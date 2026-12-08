@@ -1,0 +1,263 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Plate Logger</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<style>
+:root{--bg:#0b0d10;--fg:#f2f4f7;--mut:#9aa4b2;--acc:#4ade80;--card:rgba(18,22,28,.93)}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:var(--bg);color:var(--fg);font-family:-apple-system,system-ui,sans-serif}
+video{position:fixed;inset:0;width:100%;height:100%;object-fit:cover}
+#guide{position:fixed;left:50%;top:30%;width:88vw;max-width:520px;aspect-ratio:2/1;transform:translate(-50%,-50%);
+  border:2px dashed var(--acc);border-radius:10px;box-shadow:0 0 0 100vmax rgba(0,0,0,.45);pointer-events:none;transition:border-color .2s}
+#guide.hit{border:3px solid #fff}
+#hud,#sheet{position:fixed;left:0;right:0;bottom:0;padding:14px 16px calc(14px + env(safe-area-inset-bottom));
+  background:var(--card);border-radius:18px 18px 0 0;backdrop-filter:blur(12px)}
+#status{color:var(--mut);font-size:13px}
+#last{font:600 28px ui-monospace,Menlo,monospace;margin:6px 0 2px;min-height:34px}
+#recent{font:13px ui-monospace,Menlo,monospace;color:var(--mut);min-height:18px;margin-bottom:10px}
+.row{display:flex;gap:8px;align-items:center}.row .grow{flex:1;color:var(--mut);font-size:14px}
+button{font:600 15px -apple-system,system-ui,sans-serif;border:0;border-radius:10px;padding:10px 14px;background:#2a313b;color:var(--fg)}
+button.p{background:var(--acc);color:#052e16}
+#fileBtn{width:100%;margin-bottom:10px}
+#sheet{top:0;border-radius:0;overflow:auto;padding-top:calc(16px + env(safe-area-inset-top))}
+h2{margin:18px 0 8px;font-size:15px;color:var(--mut);font-weight:600}
+.bar{display:flex;align-items:center;gap:10px;margin:4px 0;height:26px}
+.bar code{width:80px;font:15px ui-monospace,Menlo,monospace}
+.bar i{display:block;height:14px;background:var(--acc);border-radius:4px;min-width:2px}
+.bar b{margin-left:auto;font-weight:600}
+progress{width:100%;accent-color:var(--acc)}
+label{display:block;margin:12px 0 4px;color:var(--mut);font-size:13px}
+input{width:100%;padding:10px;border-radius:8px;border:1px solid #2a313b;background:#14181e;color:var(--fg);font-size:16px}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<video id="v" playsinline muted autoplay></video>
+<div id="guide"></div>
+
+<div id="hud">
+  <div id="status">Tap Start, then fit a plate inside the box.</div>
+  <div id="last">—</div>
+  <div id="recent"></div>
+  <button id="fileBtn" class="p" hidden></button>
+  <div class="row"><span class="grow" id="chip"></span><button id="statsBtn">Stats</button><button id="setBtn">⚙</button><button id="start" class="p">Start</button></div>
+</div>
+
+<div id="sheet" hidden>
+  <div class="row"><h2 style="margin:0;flex:1;color:var(--fg);font-size:20px" id="title"></h2><button id="close">Close</button></div>
+  <div id="body"></div>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const ALNUM = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
+let worker, running = false, syncing = false, tick = 0, avgSharp = 0, recent = [];
+
+/* ---------- settings (kept in localStorage) ---------- */
+const DEF = { batch: 25, url: '', key: '', device: 'iphone-x' };
+const cfg = () => { try { return { ...DEF, ...JSON.parse(localStorage.getItem('plateCfg') || '{}') }; } catch (e) { return { ...DEF }; } };
+const saveCfg = c => { try { localStorage.setItem('plateCfg', JSON.stringify(c)); } catch (e) {} };
+
+/* ---------- local database: plates (unique + counts) and queue (waiting to upload) ---------- */
+const dbp = new Promise((res, rej) => {
+  const r = indexedDB.open('plates', 2);
+  r.onupgradeneeded = () => {
+    const d = r.result;
+    if (!d.objectStoreNames.contains('plates')) d.createObjectStore('plates', { keyPath: 'plate' });
+    if (!d.objectStoreNames.contains('queue')) d.createObjectStore('queue', { keyPath: 'id', autoIncrement: true });
+  };
+  r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
+});
+const req = (store, mode, fn) => dbp.then(db => new Promise((res, rej) => {
+  const t = db.transaction(store, mode), out = fn(t.objectStore(store));
+  t.oncomplete = () => res(out && out.result); t.onerror = () => rej(t.error);
+}));
+const allPlates = () => req('plates', 'readonly', s => s.getAll()).then(r => r.map(x => x.plate));
+const queueAll = () => req('queue', 'readonly', s => s.getAll());
+const queueDel = ids => req('queue', 'readwrite', s => { ids.forEach(i => s.delete(i)); });
+const clearAll = () => dbp.then(db => new Promise(res => {
+  const t = db.transaction(['plates', 'queue'], 'readwrite');
+  t.objectStore('plates').clear(); t.objectStore('queue').clear(); t.oncomplete = res;
+}));
+async function recordPlate(plate) {
+  const db = await dbp;
+  return new Promise((res, rej) => {
+    const t = db.transaction(['plates', 'queue'], 'readwrite'), p = t.objectStore('plates');
+    let isNew = false;
+    const g = p.get(plate);
+    g.onsuccess = () => {
+      const row = g.result, day = new Date().toISOString().slice(0, 10);
+      isNew = !row;
+      p.put(row ? { ...row, seen: row.seen + 1 } : { plate, seen: 1, first: day });
+      if (!row) t.objectStore('queue').add({ plate, day });
+    };
+    t.oncomplete = () => res(isNew); t.onerror = () => rej(t.error);
+  });
+}
+
+/* ---------- sync: Supabase every N new plates, or a .txt file if no database is set ---------- */
+async function updateChip() {
+  const c = cfg(), q = (await queueAll()).length, n = (await allPlates()).length;
+  $('chip').textContent = `${n} plates · ${c.url ? '☁' : '📄'} ${q}/${c.batch} queued`;
+  $('fileBtn').hidden = !(!c.url && q >= c.batch);
+  $('fileBtn').textContent = `Save these ${q} plates as .txt`;
+}
+async function sync(force) {
+  const c = cfg(), q = await queueAll();
+  if (!c.url || !c.key || !q.length || syncing || (!force && q.length < c.batch)) return updateChip();
+  syncing = true; $('chip').textContent = `Uploading ${q.length} plates…`;
+  try {
+    const r = await fetch(c.url.replace(/\/$/, '') + '/rest/v1/scans', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', apikey: c.key, Prefer: 'return=minimal',
+                 ...(c.key.startsWith('eyJ') ? { Authorization: 'Bearer ' + c.key } : {}) },
+      body: JSON.stringify(q.map(x => ({ plate: x.plate, scanned_on: x.day, device: c.device })))
+    });
+    if (!r.ok) throw new Error(r.status + ' ' + (await r.text()).slice(0, 80));
+    await queueDel(q.map(x => x.id));
+    $('status').textContent = `Uploaded ${q.length} plates ✓`;
+  } catch (e) { $('status').textContent = 'Upload failed, will retry: ' + e.message; }
+  syncing = false; updateChip();
+}
+$('fileBtn').onclick = async () => {
+  const q = await queueAll(), text = q.map(x => `${x.plate},${x.day}`).join('\n');
+  const file = new File([text], `plates-${Date.now()}.txt`, { type: 'text/plain' });
+  try {
+    if (navigator.canShare && navigator.canShare({ files: [file] })) await navigator.share({ files: [file] });
+    else { const a = document.createElement('a'); a.href = URL.createObjectURL(file); a.download = file.name; a.click(); }
+    await queueDel(q.map(x => x.id)); updateChip();
+  } catch (e) { /* share cancelled: keep the queue */ }
+};
+
+/* ---------- reading ---------- */
+function normalize(raw) {
+  const s = raw.toUpperCase().replace(/[^A-Z0-9]/g, '');
+  return s.length >= 5 && s.length <= 8 && /[A-Z]/.test(s) && /[0-9]/.test(s) ? s : null;
+}
+const cvs = document.createElement('canvas'), ctx = cvs.getContext('2d', { willReadFrequently: true });
+/* crops the guide box, then alternates two cleanups (contrast stretch / adaptive threshold); returns sharpness */
+function grab() {
+  const v = $('v'), r = v.getBoundingClientRect(), g = $('guide').getBoundingClientRect();
+  const sc = Math.max(r.width / v.videoWidth, r.height / v.videoHeight);
+  const ox = r.left + (r.width - v.videoWidth * sc) / 2, oy = r.top + (r.height - v.videoHeight * sc) / 2;
+  cvs.width = 720; cvs.height = Math.round(720 * g.height / g.width);
+  ctx.drawImage(v, (g.left - ox) / sc, (g.top - oy) / sc, g.width / sc, g.height / sc, 0, 0, cvs.width, cvs.height);
+  const w = cvs.width, h = cvs.height, img = ctx.getImageData(0, 0, w, h), d = img.data, gr = new Uint8Array(w * h);
+  let lo = 255, hi = 0;
+  for (let i = 0, j = 0; i < d.length; i += 4, j++) {
+    const y = (d[i] * .299 + d[i + 1] * .587 + d[i + 2] * .114) | 0;
+    gr[j] = y; if (y < lo) lo = y; if (y > hi) hi = y;
+  }
+  let s = 0;
+  for (let y = 0; y < h - 1; y += 2) for (let x = 0; x < w - 1; x += 2) { const j = y * w + x; s += Math.abs(gr[j] - gr[j + 1]) + Math.abs(gr[j] - gr[j + w]); }
+  const out = new Uint8Array(w * h);
+  if (tick % 2) {
+    const W = w + 1, I = new Uint32Array(W * (h + 1)), R = 16;
+    for (let y = 1; y <= h; y++) { let row = 0; for (let x = 1; x <= w; x++) { row += gr[(y - 1) * w + x - 1]; I[y * W + x] = I[(y - 1) * W + x] + row; } }
+    for (let y = 0; y < h; y++) {
+      const y0 = Math.max(0, y - R), y1 = Math.min(h, y + R + 1);
+      for (let x = 0; x < w; x++) {
+        const x0 = Math.max(0, x - R), x1 = Math.min(w, x + R + 1);
+        const m = (I[y1 * W + x1] - I[y0 * W + x1] - I[y1 * W + x0] + I[y0 * W + x0]) / ((x1 - x0) * (y1 - y0));
+        out[y * w + x] = gr[y * w + x] < m * .88 ? 0 : 255;
+      }
+    }
+  } else { const k = 255 / Math.max(1, hi - lo); for (let j = 0; j < out.length; j++) out[j] = (gr[j] - lo) * k; }
+  for (let i = 0, j = 0; i < d.length; i += 4, j++) d[i] = d[i + 1] = d[i + 2] = out[j];
+  ctx.putImageData(img, 0, 0);
+  return s / (w * h / 4);
+}
+
+/* a plate is logged once the same text is read twice within 8 s (60 s cooldown per plate) */
+const hits = new Map(), logged = new Map();
+async function confirmHits(found) {
+  const now = Date.now();
+  for (const [p, h] of hits) if (now - h.last > 8000) hits.delete(p);
+  for (const p of found) {
+    const h = hits.get(p) || { n: 0 }; h.n++; h.last = now; hits.set(p, h);
+    if (h.n >= 2 && !(logged.get(p) > now - 60000)) {
+      logged.set(p, now); hits.delete(p);
+      const isNew = await recordPlate(p);
+      $('last').textContent = p + (isNew ? '  ✓ new' : '  (seen before)');
+      if (isNew) { recent = [p, ...recent].slice(0, 6); $('recent').textContent = recent.slice(1).join('  '); }
+      $('guide').classList.add('hit'); setTimeout(() => $('guide').classList.remove('hit'), 500);
+      await sync(false); await updateChip();
+    }
+  }
+}
+async function loop() {
+  while (running) {
+    try {
+      tick++;
+      const sharp = grab();
+      avgSharp = avgSharp ? avgSharp * .9 + sharp * .1 : sharp;
+      if (sharp < avgSharp * .6) { await sleep(60); continue; }   // skip blurry frames
+      const { data: d } = await worker.recognize(cvs);
+      const items = d.words ? [...d.words, ...(d.lines || [])].filter(x => x.confidence > 60).map(x => x.text) : (d.text || '').split('\n');
+      const found = new Set(); items.forEach(t => { const p = normalize(t); if (p) found.add(p); });
+      await confirmHits(found);
+    } catch (e) { $('status').textContent = 'OCR error: ' + e.message; }
+    await sleep(60);
+  }
+}
+$('start').onclick = async () => {
+  if (running) { running = false; $('start').textContent = 'Start'; $('status').textContent = 'Paused.'; return; }
+  try {
+    if (!$('v').srcObject) {
+      $('status').textContent = 'Starting camera…';
+      $('v').srcObject = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 } }, audio: false });
+      await $('v').play();
+    }
+    if (!worker) {
+      $('status').textContent = 'Loading OCR (first run downloads about 10 MB)…';
+      worker = await Tesseract.createWorker('eng');
+      await worker.setParameters({ tessedit_char_whitelist: ALNUM, tessedit_pageseg_mode: '11' });
+    }
+    running = true; $('start').textContent = 'Pause';
+    $('status').textContent = 'Scanning. Fit the plate inside the box and hold steady.';
+    loop();
+  } catch (e) { $('status').textContent = 'Error: ' + e.message; }
+};
+
+/* ---------- sheets: stats + settings ---------- */
+const open = (title, html) => { $('title').textContent = title; $('body').innerHTML = html; $('sheet').hidden = false; };
+$('close').onclick = () => $('sheet').hidden = true;
+const tally = arr => { const m = {}; arr.forEach(k => m[k] = (m[k] || 0) + 1); return Object.entries(m).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])); };
+const bars = (rows, limit) => !rows.length ? '' : rows.slice(0, limit).map(([k, v]) =>
+  `<div class="bar"><code>${k}</code><i style="width:${v / rows[0][1] * 55}%"></i><b>${v}</b></div>`).join('');
+
+$('statsBtn').onclick = async () => {
+  const plates = await allPlates(), n = plates.length, chars = plates.flatMap(p => [...p]);
+  const digits = chars.filter(c => /\d/.test(c)).length;
+  open(`Stats (${n} plates)`, `
+    ${n < 50 ? `<h2>${n}/50 plates. Patterns get meaningful around 50.</h2><progress value="${n}" max="50"></progress>` : ''}
+    <h2>Most common characters</h2>${bars(tally(chars), 15)}
+    <h2>Digits vs letters</h2>${chars.length ? `${Math.round(digits / chars.length * 100)}% digits, ${Math.round(100 - digits / chars.length * 100)}% letters` : ''}
+    <h2>Plate layout (L = letter, N = number)</h2>${bars(tally(plates.map(p => [...p].map(c => /\d/.test(c) ? 'N' : 'L').join(''))), 8)}
+    <h2>Length</h2>${bars(tally(plates.map(p => p.length + ' chars')), 6)}
+    <div class="row" style="margin-top:24px"><button id="exp" class="p">Share / copy list</button><button id="clr">Clear all</button></div>`);
+  $('exp').onclick = async () => { const text = plates.join('\n'); try { navigator.share ? await navigator.share({ text }) : await navigator.clipboard.writeText(text); } catch (e) {} };
+  $('clr').onclick = async () => { if (confirm('Delete every logged plate, including the upload queue?')) { await clearAll(); updateChip(); $('sheet').hidden = true; } };
+};
+$('setBtn').onclick = () => {
+  const c = cfg();
+  open('Settings', `
+    <label>Upload every N new plates</label><input id="sBatch" type="number" min="1" value="${c.batch}">
+    <label>Supabase project URL (leave blank to save .txt files instead)</label><input id="sUrl" value="${c.url}" placeholder="https://xxxx.supabase.co">
+    <label>Supabase anon / publishable key</label><input id="sKey" value="${c.key}">
+    <label>Device name</label><input id="sDev" value="${c.device}">
+    <div class="row" style="margin-top:20px"><button id="sSave" class="p">Save</button><button id="sNow">Save + upload now</button></div>`);
+  const save = () => saveCfg({ batch: Math.max(1, +$('sBatch').value || 25), url: $('sUrl').value.trim(), key: $('sKey').value.trim(), device: $('sDev').value.trim() || 'iphone-x' });
+  $('sSave').onclick = () => { save(); $('sheet').hidden = true; updateChip(); };
+  $('sNow').onclick = async () => { save(); $('sheet').hidden = true; await sync(true); };
+};
+updateChip();
+</script>
+</body>
+</html>
