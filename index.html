@@ -32,6 +32,11 @@ h2{margin:18px 0 8px;font-size:15px;color:var(--mut);font-weight:600}
 progress{width:100%;accent-color:var(--acc)}
 label{display:block;margin:12px 0 4px;color:var(--mut);font-size:13px}
 input{width:100%;padding:10px;border-radius:8px;border:1px solid #2a313b;background:#14181e;color:var(--fg);font-size:16px}
+select{padding:9px;border-radius:8px;border:1px solid #2a313b;background:#14181e;color:var(--fg);font-size:15px;max-width:100%}
+#tagbar{margin-bottom:10px}#tagbar .row{flex-wrap:wrap}
+button.on{background:var(--acc);color:#052e16}
+input[type=checkbox]{width:auto}
+.tag{color:var(--mut);font-size:12px;margin-left:auto;text-align:right}
 [hidden]{display:none!important}
 </style>
 </head>
@@ -43,8 +48,10 @@ input{width:100%;padding:10px;border-radius:8px;border:1px solid #2a313b;backgro
   <div id="status">Tap Start, then fit a plate inside the box.</div>
   <div id="last">—</div>
   <div id="recent"></div>
+  <div id="tagbar" hidden><div class="row"><select id="tGfx"></select><button id="tAlt">⚡ no</button><button id="tCus">Custom</button><button id="tUndo">Undo</button></div></div>
   <button id="fileBtn" class="p" hidden></button>
-  <div class="row"><span class="grow" id="chip"></span><button id="statsBtn">Stats</button><button id="setBtn">⚙</button><button id="start" class="p">Start</button></div>
+  <div id="chip" style="color:var(--mut);font-size:13px;margin-bottom:8px"></div>
+  <div class="row"><button id="start" class="p" style="flex:1">Start</button><button id="listBtn">Plates</button><button id="statsBtn">Stats</button><button id="setBtn">⚙</button></div>
 </div>
 
 <div id="sheet" hidden>
@@ -60,7 +67,8 @@ const ALNUM = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
 let worker, running = false, syncing = false, tick = 0, avgSharp = 0, recent = [];
 
 /* ---------- settings (kept in localStorage) ---------- */
-const DEF = { batch: 25, url: '', key: '', device: 'iphone-x' };
+const DEF = { batch: 25, url: '', key: '', device: 'iphone-x', gfx: 'Standard,Veteran/Military,First Responder,University/Education,Sports team,Wildlife/Nature,Charity/Cause,Business/Custom company,Digital,Out-of-state,Other' };
+const esc = t => String(t).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 const cfg = () => { try { return { ...DEF, ...JSON.parse(localStorage.getItem('plateCfg') || '{}') }; } catch (e) { return { ...DEF }; } };
 const saveCfg = c => { try { localStorage.setItem('plateCfg', JSON.stringify(c)); } catch (e) {} };
 
@@ -78,7 +86,20 @@ const req = (store, mode, fn) => dbp.then(db => new Promise((res, rej) => {
   const t = db.transaction(store, mode), out = fn(t.objectStore(store));
   t.oncomplete = () => res(out && out.result); t.onerror = () => rej(t.error);
 }));
-const allPlates = () => req('plates', 'readonly', s => s.getAll()).then(r => r.map(x => x.plate));
+const allRows = () => req('plates', 'readonly', s => s.getAll());
+const allPlates = () => allRows().then(r => r.map(x => x.plate));
+const getRow = p => req('plates', 'readonly', s => s.get(p));
+const putRow = r => req('plates', 'readwrite', s => s.put(r));
+const rowMap = async () => Object.fromEntries((await allRows()).map(r => [r.plate, r]));
+async function delRow(p) {
+  const ids = (await queueAll()).filter(x => x.plate === p).map(x => x.id);
+  await req('plates', 'readwrite', s => s.delete(p)); await queueDel(ids);
+}
+async function renameRow(old, neu, row) {
+  const q = (await queueAll()).filter(x => x.plate === old);
+  await delRow(old); await putRow({ ...row, plate: neu });
+  if (q.length) await req('queue', 'readwrite', s => s.add({ plate: neu, day: q[0].day }));
+}
 const queueAll = () => req('queue', 'readonly', s => s.getAll());
 const queueDel = ids => req('queue', 'readwrite', s => { ids.forEach(i => s.delete(i)); });
 const clearAll = () => dbp.then(db => new Promise(res => {
@@ -94,7 +115,7 @@ async function recordPlate(plate) {
     g.onsuccess = () => {
       const row = g.result, day = new Date().toISOString().slice(0, 10);
       isNew = !row;
-      p.put(row ? { ...row, seen: row.seen + 1 } : { plate, seen: 1, first: day });
+      p.put(row ? { ...row, seen: row.seen + 1 } : { plate, seen: 1, first: day, ts: Date.now(), gfx: '', alt: '', cus: false });
       if (!row) t.objectStore('queue').add({ plate, day });
     };
     t.oncomplete = () => res(isNew); t.onerror = () => rej(t.error);
@@ -113,11 +134,11 @@ async function sync(force) {
   if (!c.url || !c.key || !q.length || syncing || (!force && q.length < c.batch)) return updateChip();
   syncing = true; $('chip').textContent = `Uploading ${q.length} plates…`;
   try {
-    const r = await fetch(c.url.replace(/\/$/, '') + '/rest/v1/scans', {
+    const rm = await rowMap(); const r = await fetch(c.url.replace(/\/$/, '') + '/rest/v1/scans', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', apikey: c.key, Prefer: 'return=minimal',
                  ...(c.key.startsWith('eyJ') ? { Authorization: 'Bearer ' + c.key } : {}) },
-      body: JSON.stringify(q.map(x => ({ plate: x.plate, scanned_on: x.day, device: c.device })))
+      body: JSON.stringify(q.map(x => { const t = rm[x.plate] || {}; return { plate: x.plate, scanned_on: x.day, device: c.device, graphic: t.gfx || null, alt_fuel: t.alt || null, custom: !!t.cus }; }))
     });
     if (!r.ok) throw new Error(r.status + ' ' + (await r.text()).slice(0, 80));
     await queueDel(q.map(x => x.id));
@@ -126,7 +147,7 @@ async function sync(force) {
   syncing = false; updateChip();
 }
 $('fileBtn').onclick = async () => {
-  const q = await queueAll(), text = q.map(x => `${x.plate},${x.day}`).join('\n');
+  const q = await queueAll(), rm = await rowMap(), text = q.map(x => { const t = rm[x.plate] || {}; return [x.plate, x.day, t.gfx || '', t.alt || '', t.cus ? 'custom' : ''].join(','); }).join('\n');
   const file = new File([text], `plates-${Date.now()}.txt`, { type: 'text/plain' });
   try {
     if (navigator.canShare && navigator.canShare({ files: [file] })) await navigator.share({ files: [file] });
@@ -183,9 +204,10 @@ async function confirmHits(found) {
     const h = hits.get(p) || { n: 0 }; h.n++; h.last = now; hits.set(p, h);
     if (h.n >= 2 && !(logged.get(p) > now - 60000)) {
       logged.set(p, now); hits.delete(p);
-      const isNew = await recordPlate(p);
-      $('last').textContent = p + (isNew ? '  ✓ new' : '  (seen before)');
-      if (isNew) { recent = [p, ...recent].slice(0, 6); $('recent').textContent = recent.slice(1).join('  '); }
+      const rp = await repair(p), isNew = await recordPlate(rp);
+      $('last').textContent = rp + (rp !== p ? ` (fixed from ${p})` : '') + (isNew ? '  ✓ new' : '  (seen before)');
+      if (isNew) { recent = [rp, ...recent].slice(0, 6); $('recent').textContent = recent.slice(1).join('  '); }
+      await showTag(rp);
       $('guide').classList.add('hit'); setTimeout(() => $('guide').classList.remove('hit'), 500);
       await sync(false); await updateChip();
     }
@@ -225,6 +247,64 @@ $('start').onclick = async () => {
   } catch (e) { $('status').textContent = 'Error: ' + e.message; }
 };
 
+/* ---------- layout-aware repair: only after 10+ plates show a clear layout (>=30%, seen 3+ times) ---------- */
+const shape = p => [...p].map(c => /\d/.test(c) ? 'N' : 'L').join('');
+const L2N = { O: '0', Q: '0', D: '0', I: '1', L: '1', Z: '2', S: '5', G: '6', B: '8' }, N2L = { 0: 'O', 1: 'I', 2: 'Z', 5: 'S', 6: 'G', 8: 'B' };
+async function repair(p) {
+  const plates = await allPlates(); if (plates.length < 10) return p;
+  const sh = {}; plates.forEach(x => sh[shape(x)] = (sh[shape(x)] || 0) + 1);
+  if (sh[shape(p)] >= 2) return p;
+  const best = Object.entries(sh).filter(([k, n]) => n >= 3 && n / plates.length >= .3 && k.length === p.length).sort((a, b) => b[1] - a[1])[0];
+  if (!best) return p;
+  let out = '';
+  for (let i = 0; i < p.length; i++) {
+    const want = best[0][i], c = p[i];
+    if (want === (/\d/.test(c) ? 'N' : 'L')) out += c;
+    else { const m = (want === 'N' ? L2N : N2L)[c]; if (!m) return p; out += m; }
+  }
+  return out;
+}
+
+/* ---------- tagging the plate you just logged ---------- */
+let cur = '';
+const ALTS = ['', 'plate', 'sticker'];
+const gfxOpts = (sel, blank) => `<option value="">${blank}</option>` + cfg().gfx.split(',').map(x => x.trim()).filter(Boolean).map(g => `<option${sel === g ? ' selected' : ''}>${esc(g)}</option>`).join('');
+const paint = r => { $('tAlt').textContent = '⚡ ' + (r.alt || 'no'); $('tAlt').className = r.alt ? 'on' : ''; $('tCus').className = r.cus ? 'on' : ''; };
+async function showTag(p) { cur = p; const r = await getRow(p); $('tGfx').innerHTML = gfxOpts(r.gfx, 'Plate design…'); paint(r); $('tagbar').hidden = false; }
+$('tGfx').onchange = async () => { const r = await getRow(cur); r.gfx = $('tGfx').value; await putRow(r); };
+$('tAlt').onclick = async () => { const r = await getRow(cur); r.alt = ALTS[(ALTS.indexOf(r.alt || '') + 1) % 3]; await putRow(r); paint(r); };
+$('tCus').onclick = async () => { const r = await getRow(cur); r.cus = !r.cus; await putRow(r); paint(r); };
+$('tUndo').onclick = async () => { await delRow(cur); $('tagbar').hidden = true; $('last').textContent = '—'; updateChip(); };
+
+/* ---------- plates list: filter + sort + edit ---------- */
+$('listBtn').onclick = async () => {
+  const rows = await allRows(), gfxs = [...new Set(rows.map(r => r.gfx).filter(Boolean))];
+  open(`Plates (${rows.length})`, `<div class="row"><select id="fF"><option value="">All plates</option><option value="alt">⚡ Alt fuel / EV</option><option value="cus">Custom plates</option><option value="none">Untagged</option>${gfxs.map(g => `<option>${esc(g)}</option>`).join('')}</select><select id="fS"><option>Newest</option><option>Design</option><option>Plate</option></select></div><div id="fList" style="margin-top:12px"></div>`);
+  const draw = () => {
+    const f = $('fF').value, so = $('fS').value;
+    const list = rows.filter(r => !f || (f === 'alt' ? r.alt : f === 'cus' ? r.cus : f === 'none' ? !r.gfx : r.gfx === f))
+      .sort((a, b) => so === 'Newest' ? (b.ts || 0) - (a.ts || 0) : so === 'Design' ? (a.gfx || '~').localeCompare(b.gfx || '~') || a.plate.localeCompare(b.plate) : a.plate.localeCompare(b.plate));
+    $('fList').innerHTML = list.map(r => `<div class="bar" data-p="${r.plate}" style="border-bottom:1px solid #1d232b;height:34px"><code>${r.plate}</code><span class="tag">${esc([r.gfx, r.alt && '⚡' + r.alt, r.cus && 'custom'].filter(Boolean).join(' · ') || 'untagged')}</span></div>`).join('') || '<h2>Nothing matches.</h2>';
+    $('fList').querySelectorAll('.bar').forEach(el => el.onclick = () => editPlate(el.dataset.p));
+  };
+  $('fF').onchange = $('fS').onchange = draw; draw();
+};
+async function editPlate(p) {
+  const r = await getRow(p);
+  open('Edit ' + p, `<label>Plate text</label><input id="eP" value="${p}">
+    <label>Plate design</label><select id="eG">${gfxOpts(r.gfx, 'Not set')}</select>
+    <label>Alt fuel</label><select id="eA"><option value="">None</option><option value="plate"${r.alt === 'plate' ? ' selected' : ''}>Alt-fuel plate</option><option value="sticker"${r.alt === 'sticker' ? ' selected' : ''}>Alt-fuel sticker</option></select>
+    <label><input type="checkbox" id="eC"${r.cus ? ' checked' : ''}> Custom / personalized plate</label>
+    <div class="row" style="margin-top:20px"><button id="eSave" class="p">Save</button><button id="eDel">Delete</button></div>`);
+  $('eSave').onclick = async () => {
+    const neu = $('eP').value.toUpperCase().replace(/[^A-Z0-9]/g, '');
+    Object.assign(r, { gfx: $('eG').value, alt: $('eA').value, cus: $('eC').checked });
+    if (neu && neu !== p) { if (await getRow(neu)) return alert('That plate is already logged.'); await renameRow(p, neu, r); } else await putRow(r);
+    updateChip(); $('listBtn').click();
+  };
+  $('eDel').onclick = async () => { if (confirm('Delete ' + p + '?')) { await delRow(p); updateChip(); $('listBtn').click(); } };
+}
+
 /* ---------- sheets: stats + settings ---------- */
 const open = (title, html) => { $('title').textContent = title; $('body').innerHTML = html; $('sheet').hidden = false; };
 $('close').onclick = () => $('sheet').hidden = true;
@@ -233,13 +313,16 @@ const bars = (rows, limit) => !rows.length ? '' : rows.slice(0, limit).map(([k, 
   `<div class="bar"><code>${k}</code><i style="width:${v / rows[0][1] * 55}%"></i><b>${v}</b></div>`).join('');
 
 $('statsBtn').onclick = async () => {
-  const plates = await allPlates(), n = plates.length, chars = plates.flatMap(p => [...p]);
+  const rows = await allRows(), plates = rows.map(r => r.plate), n = plates.length, chars = plates.flatMap(p => [...p]);
   const digits = chars.filter(c => /\d/.test(c)).length;
   open(`Stats (${n} plates)`, `
     ${n < 50 ? `<h2>${n}/50 plates. Patterns get meaningful around 50.</h2><progress value="${n}" max="50"></progress>` : ''}
     <h2>Most common characters</h2>${bars(tally(chars), 15)}
     <h2>Digits vs letters</h2>${chars.length ? `${Math.round(digits / chars.length * 100)}% digits, ${Math.round(100 - digits / chars.length * 100)}% letters` : ''}
     <h2>Plate layout (L = letter, N = number)</h2>${bars(tally(plates.map(p => [...p].map(c => /\d/.test(c) ? 'N' : 'L').join(''))), 8)}
+    <h2>Plate designs</h2>${bars(tally(rows.map(r => r.gfx || 'untagged')), 10)}
+    <h2>Alt fuel</h2>${bars(tally(rows.map(r => r.alt || 'none')), 3)}
+    <h2>Custom plates</h2>${bars(tally(rows.map(r => r.cus ? 'custom' : 'not custom')), 2)}
     <h2>Length</h2>${bars(tally(plates.map(p => p.length + ' chars')), 6)}
     <div class="row" style="margin-top:24px"><button id="exp" class="p">Share / copy list</button><button id="clr">Clear all</button></div>`);
   $('exp').onclick = async () => { const text = plates.join('\n'); try { navigator.share ? await navigator.share({ text }) : await navigator.clipboard.writeText(text); } catch (e) {} };
@@ -251,9 +334,10 @@ $('setBtn').onclick = () => {
     <label>Upload every N new plates</label><input id="sBatch" type="number" min="1" value="${c.batch}">
     <label>Supabase project URL (leave blank to save .txt files instead)</label><input id="sUrl" value="${c.url}" placeholder="https://xxxx.supabase.co">
     <label>Supabase anon / publishable key</label><input id="sKey" value="${c.key}">
+    <label>Plate designs list (comma-separated, edit to match what you see)</label><input id="sGfx" value="${esc(c.gfx)}">
     <label>Device name</label><input id="sDev" value="${c.device}">
     <div class="row" style="margin-top:20px"><button id="sSave" class="p">Save</button><button id="sNow">Save + upload now</button></div>`);
-  const save = () => saveCfg({ batch: Math.max(1, +$('sBatch').value || 25), url: $('sUrl').value.trim(), key: $('sKey').value.trim(), device: $('sDev').value.trim() || 'iphone-x' });
+  const save = () => saveCfg({ batch: Math.max(1, +$('sBatch').value || 25), url: $('sUrl').value.trim(), key: $('sKey').value.trim(), device: $('sDev').value.trim() || 'iphone-x', gfx: $('sGfx').value || DEF.gfx });
   $('sSave').onclick = () => { save(); $('sheet').hidden = true; updateChip(); };
   $('sNow').onclick = async () => { save(); $('sheet').hidden = true; await sync(true); };
 };
