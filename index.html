@@ -37,6 +37,8 @@ select{padding:9px;border-radius:8px;border:1px solid #2a313b;background:#14181e
 button.on{background:var(--acc);color:#052e16}
 input[type=checkbox]{width:auto}
 .tag{color:var(--mut);font-size:12px;margin-left:auto;text-align:right}
+#dbg canvas{width:100%;border-radius:6px;display:block;margin-bottom:6px}
+#dbgT{white-space:pre-wrap;font:12px ui-monospace,Menlo,monospace;color:var(--mut);margin-bottom:10px;word-break:break-all}
 [hidden]{display:none!important}
 </style>
 </head>
@@ -45,9 +47,10 @@ input[type=checkbox]{width:auto}
 <div id="guide"></div>
 
 <div id="hud">
-  <div id="status">Tap Start, then fit a plate inside the box.</div>
+  <div id="status">Tap Start, then fit a plate inside the box. (Tap this line for the debug view.)</div>
   <div id="last">—</div>
   <div id="recent"></div>
+  <div id="dbg" hidden><div id="dbgT"></div></div>
   <div id="tagbar" hidden><div class="row"><select id="tGfx"></select><button id="tAlt">⚡ no</button><button id="tCus">Custom</button><button id="tUndo">Undo</button></div></div>
   <button id="fileBtn" class="p" hidden></button>
   <div id="chip" style="color:var(--mut);font-size:13px;margin-bottom:8px"></div>
@@ -157,9 +160,10 @@ $('fileBtn').onclick = async () => {
 };
 
 /* ---------- reading ---------- */
-function normalize(raw) {
+function normalize(raw, conf = 100) {
   const s = raw.toUpperCase().replace(/[^A-Z0-9]/g, '');
-  return s.length >= 5 && s.length <= 8 && /[A-Z]/.test(s) && /[0-9]/.test(s) ? s : null;
+  if (s.length < 5 || s.length > 8 || !/[A-Z]/.test(s)) return null;
+  return /[0-9]/.test(s) || conf >= 70 ? s : null;   // letters-only vanity plates need higher OCR confidence
 }
 const cvs = document.createElement('canvas'), ctx = cvs.getContext('2d', { willReadFrequently: true });
 /* crops the guide box, then alternates two cleanups (contrast stretch / adaptive threshold); returns sharpness */
@@ -195,16 +199,36 @@ function grab() {
   return s / (w * h / 4);
 }
 
-/* a plate is logged once the same text is read twice within 8 s (60 s cooldown per plate) */
+const STOP = new Set(['ARIZONA', 'CANYON', 'STATE', 'GRAND', 'DESERT']);
+/* OCR often returns a plate as separate pieces ("ABC", "1234"), so try every run of neighbouring pieces joined together */
+function candidates(d) {
+  const out = [], joins = toks => {
+    for (let i = 0; i < toks.length; i++) { let t = '', c = 100, h = 1e9; for (let j = i; j < Math.min(toks.length, i + 4); j++) { t += toks[j].t; c = Math.min(c, toks[j].c); h = Math.min(h, toks[j].h); out.push([t, c, h]); } }
+  };
+  if (d.words && d.words.length) {
+    const w = d.words.filter(x => x.confidence > 40 && x.bbox).map(x => ({ t: x.text.replace(/[^A-Za-z0-9]/g, ''), c: x.confidence, h: x.bbox.y1 - x.bbox.y0, x: x.bbox.x0, y: (x.bbox.y0 + x.bbox.y1) / 2 })).filter(x => x.t).sort((a, b) => a.y - b.y);
+    const rows = []; w.forEach(x => { const r = rows[rows.length - 1]; r && x.y - r.y < 30 ? r.w.push(x) : rows.push({ y: x.y, w: [x] }); });
+    rows.forEach(r => joins(r.w.sort((a, b) => a.x - b.x)));
+  } else joins((d.text || '').split(/\s+/).map(t => ({ t: t.replace(/[^A-Za-z0-9]/g, ''), c: 70 })).filter(x => x.t));
+  return out;
+}
+/* logged when read twice within 8 s (reads 1 character apart count as the same), or once at 85%+ confidence */
 const hits = new Map(), logged = new Map();
-async function confirmHits(found) {
+const ham = (a, b) => a.length !== b.length ? 9 : [...a].filter((c, i) => c !== b[i]).length;
+async function confirmHits(found) {   // found: Map plate -> OCR confidence
   const now = Date.now();
-  for (const [p, h] of hits) if (now - h.last > 8000) hits.delete(p);
-  for (const p of found) {
-    const h = hits.get(p) || { n: 0 }; h.n++; h.last = now; hits.set(p, h);
-    if (h.n >= 2 && !(logged.get(p) > now - 60000)) {
+  for (const [k, h] of hits) if (now - h.last > 8000) hits.delete(k);
+  for (const [raw, cf] of found) {
+    let key = [...hits.keys()].find(k => ham(k, raw) <= 1) || raw;
+    const h = hits.get(key) || { n: 0, cf: 0 };
+    h.n++; h.last = now;
+    if (cf >= h.cf) { h.cf = cf; hits.delete(key); key = raw; }
+    hits.set(key, h);
+    const p = key;
+    if ((h.n >= 2 || (cf >= 85 && /\d/.test(p))) && ![...logged].some(([k, t]) => t > now - 60000 && ham(k, p) <= 1)) {
       logged.set(p, now); hits.delete(p);
       const rp = await repair(p), isNew = await recordPlate(rp);
+      if (isNew && isCustom(rp)) { const r0 = await getRow(rp); r0.cus = true; await putRow(r0); }
       $('last').textContent = rp + (rp !== p ? ` (fixed from ${p})` : '') + (isNew ? '  ✓ new' : '  (seen before)');
       if (isNew) { recent = [rp, ...recent].slice(0, 6); $('recent').textContent = recent.slice(1).join('  '); }
       await showTag(rp);
@@ -219,10 +243,16 @@ async function loop() {
       tick++;
       const sharp = grab();
       avgSharp = avgSharp ? avgSharp * .9 + sharp * .1 : sharp;
-      if (sharp < avgSharp * .6) { await sleep(60); continue; }   // skip blurry frames
+      if (sharp < avgSharp * .6) { $('dbgT').textContent = `Skipped blurry frame (sharpness ${sharp.toFixed(1)})`; await sleep(60); continue; }   // skip blurry frames
       const { data: d } = await worker.recognize(cvs);
-      const items = d.words ? [...d.words, ...(d.lines || [])].filter(x => x.confidence > 60).map(x => x.text) : (d.text || '').split('\n');
-      const found = new Set(); items.forEach(t => { const p = normalize(t); if (p) found.add(p); });
+      const items = d.words ? [...d.words, ...(d.lines || [])].filter(x => x.confidence > 50).map(x => [x.text, x.confidence]) : (d.text || '').split('\n').map(t => [t, 70]);
+      const found = new Map(), maxH = Math.max(0, ...(d.words || []).map(w => w.bbox ? w.bbox.y1 - w.bbox.y0 : 0));
+      candidates(d).forEach(([t, cf, h]) => {
+        const p = cf >= 55 && normalize(t, cf);
+        // letters-only reads must be as tall as the biggest text, so "ARIZONA" and slogans don't count as vanity plates
+        if (p && !STOP.has(p) && (/\d/.test(p) || !(h < .75 * maxH)) && !(found.get(p) >= cf)) found.set(p, cf);
+      });
+      $('dbgT').textContent = `sharp ${sharp.toFixed(1)} · ${tick % 2 ? 'threshold' : 'contrast'} mode\nOCR saw: ${items.map(([t, cf]) => t.trim() + ' (' + Math.round(cf) + ')').join('   ') || 'nothing'}\nAccepted: ${[...found.keys()].join(', ') || 'none'}`;
       await confirmHits(found);
     } catch (e) { $('status').textContent = 'OCR error: ' + e.message; }
     await sleep(60);
@@ -233,7 +263,7 @@ $('start').onclick = async () => {
   try {
     if (!$('v').srcObject) {
       $('status').textContent = 'Starting camera…';
-      $('v').srcObject = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 } }, audio: false });
+      $('v').srcObject = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } }, audio: false });
       await $('v').play();
     }
     if (!worker) {
@@ -248,6 +278,7 @@ $('start').onclick = async () => {
 };
 
 /* ---------- layout-aware repair: only after 10+ plates show a clear layout (>=30%, seen 3+ times) ---------- */
+const isCustom = p => !/\d/.test(p) || /[A-Z]\d+[A-Z]/.test(p);   // vanity: all letters, or digits swapped in for letters (M0NEYY)
 const shape = p => [...p].map(c => /\d/.test(c) ? 'N' : 'L').join('');
 const L2N = { O: '0', Q: '0', D: '0', I: '1', L: '1', Z: '2', S: '5', G: '6', B: '8' }, N2L = { 0: 'O', 1: 'I', 2: 'Z', 5: 'S', 6: 'G', 8: 'B' };
 async function repair(p) {
@@ -256,11 +287,11 @@ async function repair(p) {
   if (sh[shape(p)] >= 2) return p;
   const best = Object.entries(sh).filter(([k, n]) => n >= 3 && n / plates.length >= .3 && k.length === p.length).sort((a, b) => b[1] - a[1])[0];
   if (!best) return p;
-  let out = '';
+  let out = '', ch = 0;
   for (let i = 0; i < p.length; i++) {
     const want = best[0][i], c = p[i];
     if (want === (/\d/.test(c) ? 'N' : 'L')) out += c;
-    else { const m = (want === 'N' ? L2N : N2L)[c]; if (!m) return p; out += m; }
+    else { const m = (want === 'N' ? L2N : N2L)[c]; if (!m || ++ch > 1) return p; out += m; }
   }
   return out;
 }
@@ -294,7 +325,7 @@ async function editPlate(p) {
   open('Edit ' + p, `<label>Plate text</label><input id="eP" value="${p}">
     <label>Plate design</label><select id="eG">${gfxOpts(r.gfx, 'Not set')}</select>
     <label>Alt fuel</label><select id="eA"><option value="">None</option><option value="plate"${r.alt === 'plate' ? ' selected' : ''}>Alt-fuel plate</option><option value="sticker"${r.alt === 'sticker' ? ' selected' : ''}>Alt-fuel sticker</option></select>
-    <label><input type="checkbox" id="eC"${r.cus ? ' checked' : ''}> Custom / personalized plate</label>
+    <label><input type="checkbox" id="eC"${r.cus ? ' checked' : ''}> Custom (vanity) plate, like CARATZ or M0NEYY</label>
     <div class="row" style="margin-top:20px"><button id="eSave" class="p">Save</button><button id="eDel">Delete</button></div>`);
   $('eSave').onclick = async () => {
     const neu = $('eP').value.toUpperCase().replace(/[^A-Z0-9]/g, '');
@@ -341,6 +372,8 @@ $('setBtn').onclick = () => {
   $('sSave').onclick = () => { save(); $('sheet').hidden = true; updateChip(); };
   $('sNow').onclick = async () => { save(); $('sheet').hidden = true; await sync(true); };
 };
+$('dbg').insertBefore(cvs, $('dbgT'));
+$('status').onclick = () => $('dbg').hidden = !$('dbg').hidden;
 updateChip();
 </script>
 </body>
